@@ -43,8 +43,22 @@ APP_BASE = os.environ.get("APP_BASE", "https://routes.anselmlong.com")
 # `web_app` buttons are only allowed in private chats (not groups), but this
 # t.me link opens the Mini App full-screen and works everywhere.
 MINI_APP_LINK = os.environ.get("MINI_APP_LINK", "https://t.me/nuscc_routes_bot/USC_ROUTES")
-# The group the bot archives from. Empty until set (see /setchat).
-CHAT_ID = int(os.environ["CHAT_ID"]) if os.environ.get("CHAT_ID") else None
+# The group the bot archives from. /setchat writes data/chat.json, which
+# overrides the CHAT_ID env var so a runtime /setchat survives restarts.
+CHAT_CFG = BASE_DIR / "data" / "chat.json"
+
+
+def _load_chat_id():
+    try:
+        return int(json.loads(CHAT_CFG.read_text())["chat_id"])
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError) as e:
+        log.warning("ignoring unreadable %s: %s", CHAT_CFG, e)
+    return int(os.environ["CHAT_ID"]) if os.environ.get("CHAT_ID") else None
+
+
+CHAT_ID = _load_chat_id()
 
 storage = Storage()
 
@@ -312,7 +326,7 @@ def _threshold_label(min_grade_low):
 
 async def cmd_notify(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Get a DM when a new route matching your preferences is archived:
-    /notify [grade] [wall] | off (no args shows your current status).
+    /notify [grade] [wall] | all | off (no args shows your current status).
 
     Only works as a private message to the bot -- Telegram never lets a
     bot message someone who hasn't spoken to it first, so there's no way
@@ -335,7 +349,7 @@ async def cmd_notify(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not sub:
             await update.effective_message.reply_text(
                 "You're not subscribed. /notify V4 left for new routes of "
-                "V4 and up on the left wall, or just /notify for everything."
+                "V4 and up on the left wall, or /notify all for everything."
             )
             return
         grade = _threshold_label(sub["min_grade_low"])
@@ -471,16 +485,16 @@ async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_setchat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global CHAT_ID
     user = update.effective_user
     if not user or not _is_admin(user.id):
         await update.effective_message.reply_text("⛔ admins only.")
         return
     chat = update.effective_chat
-    # record chat + group name in a small config file for /chat
-    cfg = BASE_DIR / "data" / "chat.json"
-    cfg.parent.mkdir(exist_ok=True)
+    CHAT_CFG.parent.mkdir(exist_ok=True)
     data = {"chat_id": chat.id, "title": getattr(chat, "title", None)}
-    cfg.write_text(json.dumps(data))
+    CHAT_CFG.write_text(json.dumps(data))
+    CHAT_ID = chat.id
     await update.effective_message.reply_text(
         f"✅ Tracking group: {getattr(chat,'title', chat.id)} (id {chat.id})."
     )
@@ -495,6 +509,7 @@ async def _delete_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE, route_
         InlineKeyboardButton("Yes, delete", callback_data=f"del_yes:{route_id}"),
         InlineKeyboardButton("Cancel", callback_data=f"del_no:{route_id}"),
     ]])
+    await update.callback_query.answer()
     await update.callback_query.edit_message_text(
         f"Delete *{_md_escape(route['name'])}* ({route['grade']})?",
         parse_mode="Markdown", reply_markup=kb
@@ -503,6 +518,7 @@ async def _delete_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE, route_
 
 async def _do_delete(update: Update, ctx: ContextTypes.DEFAULT_TYPE, route_id):
     storage.delete_route(route_id)
+    await update.callback_query.answer()
     await update.callback_query.edit_message_text("🗑 Deleted.")
 
 
@@ -531,6 +547,7 @@ async def _edit_flow(update: Update, ctx: ContextTypes.DEFAULT_TYPE, route_id):
         await update.callback_query.answer("Not found.")
         return
     ctx.user_data["editing_route"] = route_id
+    await update.callback_query.answer()
     await update.callback_query.edit_message_text(
         "Send the new caption (e.g. `New Name / V5 / right slab`). "
         "Or /cancel.",
@@ -574,10 +591,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     user = q.from_user
+    # A non-admin tapping an admin button gets a private alert; editing the
+    # message would wipe the confirmation for the admin who asked for it.
     if not user or not _is_admin(user.id):
-        await q.edit_message_text("⛔ admins only.")
+        await q.answer("⛔ admins only.", show_alert=True)
         return
     data = q.data
     if data.startswith("del:"):
@@ -585,6 +603,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("del_yes:"):
         await _do_delete(update, ctx, int(data.split(":")[1]))
     elif data.startswith("del_no:"):
+        await q.answer()
         await q.edit_message_text("Cancelled.")
     elif data.startswith("edit:"):
         await _edit_flow(update, ctx, int(data.split(":")[1]))
@@ -594,10 +613,14 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         token = data.split(":", 1)[1]
         wall = None if token == "ALL" else token
         n = storage.retire_wall(wall)
+        await q.answer()
         label = "all walls" if wall is None else wall
         await q.edit_message_text(f"✅ Retired {n} route{'' if n == 1 else 's'} on {label}.")
     elif data.startswith("reset_no:"):
+        await q.answer()
         await q.edit_message_text("Cancelled.")
+    else:
+        await q.answer()
 
 
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -623,7 +646,7 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if a["top_routes"]:
         lines += ["", "*Most-viewed*"]
         for t in a["top_routes"][:5]:
-            lines.append(f"{t['c']}×  {t['name']}")
+            lines.append(f"{t['c']}×  {_md_escape(t['name'])}")
     await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 

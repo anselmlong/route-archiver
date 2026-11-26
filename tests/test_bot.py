@@ -246,8 +246,58 @@ def test_on_callback_requires_admin_for_reset_and_retire(bot_module):
     cq = FakeCallbackQuery(f"retire:{r['id']}", FakeUser(NON_ADMIN_ID))
     update = FakeUpdate(callback_query=cq)
     run(bot_module.on_callback(update, FakeCtx()))
-    assert "admins only" in cq.text_edits[0]["text"]
+    assert cq.answers == ["⛔ admins only."]
+    # the admin's message is left intact for the admin who opened it
+    assert cq.text_edits == [] and cq.markup_edits == []
     assert bot_module.storage.get_route(r["id"])["retired_at"] is None
+
+
+@pytest.mark.parametrize("data", ["del:{id}", "del_yes:{id}", "del_no:{id}", "edit:{id}",
+                                  "retire:{id}", "reset_yes:Left", "reset_no:Left",
+                                  "del:999999", "edit:999999", "retire:999999"])
+def test_on_callback_answers_exactly_once(bot_module, data):
+    r = _seed(bot_module, wall="Left")
+    cq = FakeCallbackQuery(data.format(id=r["id"]), FakeUser(ADMIN_ID))
+    run(bot_module.on_callback(FakeUpdate(callback_query=cq), FakeCtx()))
+    assert len(cq.answers) == 1
+
+
+# --------------------------------------------------------------------------- #
+# /setchat persists across restarts
+# --------------------------------------------------------------------------- #
+def test_cmd_setchat_updates_chat_id_and_survives_reload(bot_module, tmp_path, monkeypatch):
+    cfg = tmp_path / "data" / "chat.json"
+    monkeypatch.setattr(bot_module, "CHAT_CFG", cfg)
+    monkeypatch.setattr(bot_module, "CHAT_ID", None)
+    monkeypatch.setenv("CHAT_ID", "-1")
+    msg = FakeMessage()
+    update = FakeUpdate(user=FakeUser(ADMIN_ID), message=msg,
+                        chat=FakeChat(id=-1005, type="supergroup"))
+    run(bot_module.cmd_setchat(update, FakeCtx()))
+    assert bot_module.CHAT_ID == -1005
+    # the file wins over the env var on the next start
+    assert bot_module._load_chat_id() == -1005
+
+
+def test_load_chat_id_falls_back_to_env(bot_module, tmp_path, monkeypatch):
+    monkeypatch.setattr(bot_module, "CHAT_CFG", tmp_path / "missing.json")
+    monkeypatch.setenv("CHAT_ID", "-42")
+    assert bot_module._load_chat_id() == -42
+    monkeypatch.delenv("CHAT_ID")
+    assert bot_module._load_chat_id() is None
+
+
+# --------------------------------------------------------------------------- #
+# /stats
+# --------------------------------------------------------------------------- #
+def test_cmd_stats_escapes_route_names(bot_module, monkeypatch):
+    monkeypatch.setattr(bot_module.storage, "analytics", lambda days: {
+        "events": {}, "active_users": 0, "total_known_users": 0, "subscriptions": 0,
+        "top_routes": [{"c": 3, "name": "snake_case *crimp* [x]"}],
+    })
+    msg = FakeMessage()
+    run(bot_module.cmd_stats(FakeUpdate(user=FakeUser(ADMIN_ID), message=msg), FakeCtx()))
+    assert r"snake\_case \*crimp\* \[x]" in msg.replies[0]["text"]
 
 
 # --------------------------------------------------------------------------- #
@@ -319,11 +369,12 @@ def test_cmd_notify_off_unsubscribes(bot_module):
     assert bot_module.storage.get_subscription(NON_ADMIN_ID) is None
 
 
-def test_cmd_notify_with_no_grade_or_wall_subscribes_to_everything(bot_module):
+@pytest.mark.parametrize("args", [["all"], ["gibberish"]])
+def test_cmd_notify_with_no_grade_or_wall_subscribes_to_everything(bot_module, args):
     chat = FakeChat(id=NON_ADMIN_ID, type="private")
     msg = FakeMessage()
     update = FakeUpdate(user=FakeUser(NON_ADMIN_ID), message=msg, chat=chat)
-    run(bot_module.cmd_notify(update, FakeCtx(args=["gibberish"])))
+    run(bot_module.cmd_notify(update, FakeCtx(args=args)))
     sub = bot_module.storage.get_subscription(NON_ADMIN_ID)
     assert sub["min_grade_low"] is None
     assert sub["wall"] is None
